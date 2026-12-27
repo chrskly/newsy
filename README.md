@@ -19,3 +19,9 @@ To write the PDF directly to another directory, use `-o`/`--output-dir`
 ```
 ./newsy.py --output-dir ~/path/to/sync/folder/
 ```
+
+## Sources
+
+Sources are listed in `FEEDS` in `newsy.py` as `[ name, url, priority ]`.
+Sources with a higher priority go at the start of the PDF. Sources with the same
+priority are mixed together, newest first.

@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import os
+import sys
 from datetime import timedelta, timezone
 import feedparser
 from newspaper import Article
@@ -19,12 +20,17 @@ FONT_SIZE_SOURCE = 12
 FONT_SIZE_BODY = 10
 ARTICLE_DAYS = 1
 
+# [ name, url, priority ]
+# Higher priority sources come first in the PDF. Sources with equal priority are
+# mixed together, newest first.
 FEEDS = [
-    [ "TheJournal", "https://thejournal.ie/feed/" ],
-    [ "TheGuardian", "https://www.theguardian.com/world/rss" ],
-    [ "RTE", "https://rte.ie/feeds/rss/?index=/news/" ],
-    [ "Hackaday", "https://hackaday.com/feed/" ],
-    [ "Pluralistic", "https://pluralistic.net/feed/" ],
+    [ "Pluralistic", "https://pluralistic.net/feed/", 10 ],
+    [ "Hackaday", "https://hackaday.com/feed/", 10 ],
+    #[ "TheJournal", "https://thejournal.ie/feed/", 5 ],
+    [ "TheGuardian", "https://www.theguardian.com/europe/rss", 5 ],
+    [ "RTE", "https://rte.ie/feeds/rss/?index=/news/", 5 ],
+    [ "Slashdot", "https://rss.slashdot.org/Slashdot/slashdotMain", 5 ],
+    [ "TheRegister", "https://www.theregister.com/?lab_viewport=rss", 5],
 ]
 
 ARTICLES = []
@@ -36,22 +42,47 @@ def ensure_aware_utc(dt):
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
 
+def entry_date(entry):
+    # The feed's own timestamp is far more reliable than newspaper's guess,
+    # which is often missing or truncated to midnight.
+    for key in ('published_parsed', 'updated_parsed'):
+        t = entry.get(key)
+        if t:
+            # feedparser normalises *_parsed to UTC
+            return datetime.datetime(*t[:6], tzinfo=timezone.utc)
+    return None
+
 def fetch_article(url):
     article = Article(url)
     article.download()
     article.parse()
     a = { 'title': article.title, 'publish_date': article.publish_date, 'text': article.text }
-    #print(article.__dir__())
     return a
 
-def fetch_feed(feed_url, feed_name=None):
+def fetch_feed(feed_url, feed_name=None, priority=0):
     print(f"Processing feed: {feed_name} : {feed_url}")
     d = feedparser.parse(feed_url)
+    if not d.entries:
+        print(f"  WARNING: no entries (status={d.get('status')}, error={d.get('bozo_exception')})",
+              file=sys.stderr)
+        return
+    cutoff = datetime.datetime.now(timezone.utc) - timedelta(days=ARTICLE_DAYS)
     for entry in d.entries:
-        url = entry.link
-        article_data = fetch_article(url)
+        feed_date = entry_date(entry)
+        if feed_date and feed_date <= cutoff:
+            continue  # too old, don't bother downloading
+        try:
+            article_data = fetch_article(entry.link)
+        except Exception as e:
+            print(f"  WARNING: failed to fetch {entry.link}: {e}", file=sys.stderr)
+            continue
+        if feed_date:
+            article_data['publish_date'] = feed_date
+        if not article_data['title']:
+            article_data['title'] = entry.get('title', '')
         if feed_name:
             article_data['feed_name'] = feed_name
+        article_data['priority'] = priority
         print("  Article fetched:", article_data['title'])
         ARTICLES.append(article_data)
 
@@ -62,7 +93,8 @@ def get_sorted_articles():
         pub_date = ensure_aware_utc(article['publish_date'])
         if pub_date and pub_date > now - timedelta(days=ARTICLE_DAYS):
             recent_articles.append(article)
-    recent_articles.sort(key=lambda x: ensure_aware_utc(x['publish_date']), reverse=True)
+    # Highest priority first, then newest first within the same priority
+    recent_articles.sort(key=lambda x: (x['priority'], ensure_aware_utc(x['publish_date'])), reverse=True)
     return recent_articles
 
 def write_article_to_pdf(canvas, article):
@@ -130,10 +162,14 @@ datestamp = datetime.datetime.now().strftime("%Y-%m-%d")
 pdf_file = os.path.join(args.output_dir, f"{datestamp}-articles.pdf")
 canvas = Canvas(pdf_file)
 
-for feed in FEEDS:
-    fetch_feed(feed[1], feed_name=feed[0])
+for name, url, priority in FEEDS:
+    fetch_feed(url, feed_name=name, priority=priority)
 
-for article in get_sorted_articles():
+articles = get_sorted_articles()
+if not articles:
+    sys.exit(f"No articles from the last {ARTICLE_DAYS} day(s); not writing {pdf_file}")
+
+for article in articles:
     print(f"Writing article: {article['title'], article['feed_name']}")
     write_article_to_pdf(canvas, article)
 
